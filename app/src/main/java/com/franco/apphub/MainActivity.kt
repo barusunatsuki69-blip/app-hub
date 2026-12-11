@@ -2,14 +2,20 @@ package com.franco.apphub
 
 import android.app.Activity
 import android.app.Dialog
+import android.content.BroadcastReceiver
 import android.content.ClipData
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ResolveInfo
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.InputFilter
 import android.text.InputType
@@ -38,36 +44,57 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import java.text.BreakIterator
 import java.util.Calendar
 import java.util.UUID
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
 
-    private class Entry(val pkg: String, val label: String, val icon: Drawable)
+    private class Entry(val pkg: String, val label: String, val ri: ResolveInfo)
 
     private class Section(
         val id: String,
         var name: String,
+        var icon: String,
         var colorIdx: Int,
-        var collapsed: Boolean,
         val apps: MutableList<String>
     )
 
+    private class Row(val icon: ImageView, val name: TextView, val sub: TextView, val check: CheckBox)
+
     private val sections = ArrayList<Section>()
-    private val grids = HashMap<String, GridLayout>()
+    private var selectedId: String? = null
     private val missing = HashSet<String>()
 
     private lateinit var root: FrameLayout
+    private lateinit var rail: LinearLayout
+    private lateinit var header: LinearLayout
     private lateinit var scroll: ScrollView
-    private lateinit var box: LinearLayout
-    private lateinit var greeting: TextView
-    private lateinit var hint: TextView
+    private lateinit var content: LinearLayout
     private lateinit var trash: TextView
+
+    private var grid: GridLayout? = null
+    private var shownSection: Section? = null
 
     private var firstRender = true
     private var dragActive = false
     private var scrollDir = 0
     private var scrolling = false
+
+    // The app list and the icons are loaded off the main thread, so nothing can freeze the screen.
+    private val ui = Handler(Looper.getMainLooper())
+    private val bg = Executors.newFixedThreadPool(3)
+    private var catalog: List<Entry>? = null
+    private var catalogLoading = false
+    private val catalogWaiters = ArrayList<() -> Unit>()
+    private val iconCache = HashMap<String, Drawable.ConstantState>()
+
+    private val pkgReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            loadCatalog(true, null)
+        }
+    }
 
     private val cDim = Color.parseColor("#8A8AA0")
     private val cCard = Color.parseColor("#1C1C28")
@@ -84,7 +111,23 @@ class MainActivity : Activity() {
         Color.parseColor("#A3E635")
     )
 
-    // Keeps the page scrolling while an app tile is being dragged near the top/bottom.
+    // Section icons (emoji written as escapes so this file stays plain ASCII).
+    private val icons = arrayOf(
+        // controller, joystick, alien, die, target, trophy, puzzle
+        "\uD83C\uDFAE", "\uD83D\uDD79\uFE0F", "\uD83D\uDC7E", "\uD83C\uDFB2", "\uD83C\uDFAF", "\uD83C\uDFC6", "\uD83E\uDDE9",
+        // test tube, wrench, tools, gear, laptop, phone, plug
+        "\uD83E\uDDEA", "\uD83D\uDD27", "\uD83D\uDEE0\uFE0F", "\u2699\uFE0F", "\uD83D\uDCBB", "\uD83D\uDCF1", "\uD83D\uDD0C",
+        // star, heart, fire, bolt, rocket, gem, gift
+        "\u2B50", "\u2764\uFE0F", "\uD83D\uDD25", "\u26A1", "\uD83D\uDE80", "\uD83D\uDC8E", "\uD83C\uDF81",
+        // speech, receiver, email, globe, lock, shield, robot
+        "\uD83D\uDCAC", "\uD83D\uDCDE", "\uD83D\uDCE7", "\uD83C\uDF10", "\uD83D\uDD12", "\uD83D\uDEE1\uFE0F", "\uD83E\uDD16",
+        // music, headphones, clapper, tv, camera, palette, books
+        "\uD83C\uDFB5", "\uD83C\uDFA7", "\uD83C\uDFAC", "\uD83D\uDCFA", "\uD83D\uDCF7", "\uD83C\uDFA8", "\uD83D\uDCDA",
+        // briefcase, money, cart, plane, map, house, folder
+        "\uD83D\uDCBC", "\uD83D\uDCB0", "\uD83D\uDED2", "\u2708\uFE0F", "\uD83D\uDDFA\uFE0F", "\uD83C\uDFE0", "\uD83D\uDCC1"
+    )
+
+    // Keeps the page scrolling while an app tile is dragged near the top/bottom.
     private val autoScroll = object : Runnable {
         override fun run() {
             if (!dragActive || scrollDir == 0) {
@@ -102,12 +145,12 @@ class MainActivity : Activity() {
 
     private fun withAlpha(c: Int, a: Int): Int = (c and 0x00FFFFFF) or (a shl 24)
 
-    private fun rounded(color: Int, radiusDp: Int, strokeColor: Int = 0): GradientDrawable {
+    private fun rounded(color: Int, radiusDp: Int, strokeColor: Int = 0, strokeDp: Int = 1): GradientDrawable {
         val g = GradientDrawable()
         g.shape = GradientDrawable.RECTANGLE
         g.cornerRadius = dp(radiusDp).toFloat()
         g.setColor(color)
-        if (strokeColor != 0) g.setStroke(dp(1), strokeColor)
+        if (strokeColor != 0) g.setStroke(dp(strokeDp), strokeColor)
         return g
     }
 
@@ -154,11 +197,122 @@ class MainActivity : Activity() {
         }
     }
 
+    // First visible character (an emoji can be several code points long).
+    private fun firstGlyph(s: String): String {
+        val t = s.trim()
+        if (t.isEmpty()) return ""
+        val bi = BreakIterator.getCharacterInstance()
+        bi.setText(t)
+        val end = bi.next()
+        return if (end == BreakIterator.DONE) t else t.substring(0, end)
+    }
+
+    // Picks a fitting icon from the section name until the user chooses one by hand.
+    private fun suggestIcon(name: String): String {
+        val n = name.trim().lowercase()
+        fun has(vararg keys: String): Boolean {
+            for (k in keys) {
+                if (n.contains(k)) return true
+            }
+            return false
+        }
+        return when {
+            has("gpt", "assistant", "chatbot") || Regex("\\bai\\b").containsMatchIn(n) -> icons[27]
+            has("homebrew", "hack") -> icons[7]
+            has("game", "gaming", "console", "arcade") -> icons[0]
+            has("emulat", "retro") -> icons[1]
+            has("essential", "favorit", "favourit", "must") -> icons[14]
+            has("tool", "util") -> icons[9]
+            has("social", "chat", "messag", "friend") -> icons[21]
+            has("music", "audio", "podcast", "radio") -> icons[28]
+            has("video", "media", "stream", "movie", "film") -> icons[30]
+            has("photo", "camera", "gallery", "picture") -> icons[32]
+            has("work", "office", "business", "product") -> icons[35]
+            has("study", "school", "learn", "book", "read") -> icons[34]
+            has("shop", "store", "buy", "market") -> icons[37]
+            has("bank", "money", "financ", "crypto", "wallet") -> icons[36]
+            has("travel", "trip", "map", "navig") -> icons[38]
+            has("health", "fitness", "sport", "gym") -> icons[15]
+            has("web", "browser", "internet", "online") -> icons[24]
+            has("secur", "privacy", "vpn") -> icons[25]
+            has("system", "setting", "device") -> icons[10]
+            else -> icons[41]
+        }
+    }
+
+    // ---------- background work ----------
+
+    private fun runBg(task: () -> Unit) {
+        try {
+            bg.execute { task() }
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun loadCatalog(force: Boolean, then: (() -> Unit)?) {
+        if (then != null) {
+            if (catalog != null && !force) {
+                then()
+                return
+            }
+            catalogWaiters.add(then)
+        }
+        if (catalogLoading) return
+        catalogLoading = true
+        runBg {
+            val pm = packageManager
+            val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val list: List<Entry> = try {
+                pm.queryIntentActivities(launcher, 0)
+                    .map { Entry(it.activityInfo.packageName, it.loadLabel(pm).toString(), it) }
+                    .filter { it.pkg != packageName }
+                    .distinctBy { it.pkg }
+                    .sortedBy { it.label.lowercase() }
+            } catch (e: Exception) {
+                emptyList()
+            }
+            ui.post {
+                catalog = list
+                catalogLoading = false
+                val ws = ArrayList(catalogWaiters)
+                catalogWaiters.clear()
+                for (w in ws) w()
+            }
+        }
+    }
+
+    // Shows an app icon without blocking: cached copy at once, otherwise loaded in the background.
+    private fun bindIcon(iv: ImageView, pkg: String, loader: () -> Drawable?) {
+        iv.tag = pkg
+        val cs = iconCache[pkg]
+        if (cs != null) {
+            iv.setImageDrawable(cs.newDrawable(resources))
+            return
+        }
+        iv.setImageDrawable(null)
+        runBg {
+            val d: Drawable? = try {
+                loader()
+            } catch (e: Exception) {
+                null
+            }
+            if (d != null) {
+                ui.post {
+                    val st = d.constantState
+                    if (st != null) iconCache[pkg] = st
+                    if (iv.tag == pkg) iv.setImageDrawable(d)
+                }
+            }
+        }
+    }
+
     // ---------- storage ----------
 
     private fun load() {
         sections.clear()
-        val raw = getSharedPreferences("hub", MODE_PRIVATE).getString("data", null) ?: return
+        val prefs = getSharedPreferences("hub", MODE_PRIVATE)
+        selectedId = prefs.getString("sel", null)
+        val raw = prefs.getString("data", null) ?: return
         try {
             val arr = JSONArray(raw)
             for (i in 0 until arr.length()) {
@@ -168,15 +322,10 @@ class MainActivity : Activity() {
                 if (a != null) {
                     for (j in 0 until a.length()) apps.add(a.getString(j))
                 }
-                sections.add(
-                    Section(
-                        o.getString("id"),
-                        o.optString("name", "Section"),
-                        o.optInt("color", 0),
-                        o.optBoolean("collapsed", false),
-                        apps
-                    )
-                )
+                val name = o.optString("name", "Section")
+                var icon = o.optString("icon", "")
+                if (icon.isEmpty()) icon = suggestIcon(name)
+                sections.add(Section(o.getString("id"), name, icon, o.optInt("color", 0), apps))
             }
         } catch (e: Exception) {
             sections.clear()
@@ -189,31 +338,33 @@ class MainActivity : Activity() {
             val o = JSONObject()
             o.put("id", s.id)
             o.put("name", s.name)
+            o.put("icon", s.icon)
             o.put("color", s.colorIdx)
-            o.put("collapsed", s.collapsed)
             val a = JSONArray()
             for (p in s.apps) a.put(p)
             o.put("apps", a)
             arr.put(o)
         }
-        getSharedPreferences("hub", MODE_PRIVATE).edit().putString("data", arr.toString()).apply()
+        getSharedPreferences("hub", MODE_PRIVATE).edit()
+            .putString("data", arr.toString())
+            .putString("sel", selectedId)
+            .apply()
     }
 
-    // After a drag: the tiles on screen are the truth. Apps that are only hidden because
-    // they are currently uninstalled stay remembered at the end of their section.
+    // After a drag: the tiles on screen are the truth for the section being shown. Apps that are
+    // only hidden because they are currently uninstalled stay remembered at the end of the list.
     private fun persistFromViews() {
-        for (sec in sections) {
-            val g = grids[sec.id] ?: continue
-            val shown = ArrayList<String>()
-            for (i in 0 until g.childCount) {
-                val p = g.getChildAt(i).tag as? String
-                if (p != null && p !in shown) shown.add(p)
-            }
-            val keep = sec.apps.filter { it in missing && it !in shown }
-            sec.apps.clear()
-            sec.apps.addAll(shown)
-            sec.apps.addAll(keep)
+        val sec = shownSection ?: return
+        val g = grid ?: return
+        val shown = ArrayList<String>()
+        for (i in 0 until g.childCount) {
+            val p = g.getChildAt(i).tag as? String
+            if (p != null && p !in shown) shown.add(p)
         }
+        val keep = sec.apps.filter { it in missing && it !in shown }
+        sec.apps.clear()
+        sec.apps.addAll(shown)
+        sec.apps.addAll(keep)
         save()
     }
 
@@ -231,31 +382,38 @@ class MainActivity : Activity() {
             intArrayOf(Color.parseColor("#0B0B12"), Color.parseColor("#171126"))
         )
 
+        val main = LinearLayout(this)
+        main.orientation = LinearLayout.HORIZONTAL
+        root.addView(main, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+
+        // Left rail: one icon per section.
+        val railScroll = ScrollView(this)
+        railScroll.isVerticalScrollBarEnabled = false
+        railScroll.setBackgroundColor(Color.parseColor("#0D0D14"))
+        rail = LinearLayout(this)
+        rail.orientation = LinearLayout.VERTICAL
+        rail.setPadding(0, dp(16), 0, dp(24))
+        railScroll.addView(rail)
+        main.addView(railScroll, LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.MATCH_PARENT))
+
+        // Right panel: section title and the app grid.
+        val panel = LinearLayout(this)
+        panel.orientation = LinearLayout.VERTICAL
+        main.addView(panel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+
+        header = LinearLayout(this)
+        header.orientation = LinearLayout.VERTICAL
+        header.setPadding(dp(20), dp(24), dp(8), dp(8))
+        panel.addView(header)
+
         scroll = ScrollView(this)
         scroll.isVerticalScrollBarEnabled = false
-
-        val col = LinearLayout(this)
-        col.orientation = LinearLayout.VERTICAL
-        col.setPadding(dp(20), dp(48), dp(20), dp(140))
-
-        greeting = makeText("", 14f, cDim)
-        val title = makeText("Your apps", 30f, Color.WHITE, true)
-        title.setPadding(0, dp(4), 0, dp(6))
-
-        box = LinearLayout(this)
-        box.orientation = LinearLayout.VERTICAL
-
-        hint = makeText("", 12f, cDim)
-        hint.gravity = Gravity.CENTER_HORIZONTAL
-        hint.setPadding(0, dp(20), 0, 0)
-
-        col.addView(greeting)
-        col.addView(title)
-        col.addView(box)
-        col.addView(hint)
-        scroll.addView(col)
-        root.addView(scroll, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        content = LinearLayout(this)
+        content.orientation = LinearLayout.VERTICAL
+        content.setPadding(dp(16), dp(4), dp(16), dp(140))
+        scroll.addView(content)
+        panel.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         trash = makeText("Drop here to remove", 14f, Color.parseColor("#FF9AAA"), true)
         trash.gravity = Gravity.CENTER
@@ -263,7 +421,7 @@ class MainActivity : Activity() {
         trashStyle(false)
         val tlp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(64), Gravity.BOTTOM)
-        tlp.setMargins(dp(24), 0, dp(24), dp(32))
+        tlp.setMargins(dp(72 + 16), 0, dp(16), dp(32))
         root.addView(trash, tlp)
 
         trash.setOnDragListener { v, ev ->
@@ -315,6 +473,17 @@ class MainActivity : Activity() {
         }
 
         setContentView(root)
+
+        try {
+            val f = IntentFilter()
+            f.addAction(Intent.ACTION_PACKAGE_ADDED)
+            f.addAction(Intent.ACTION_PACKAGE_REMOVED)
+            f.addAction(Intent.ACTION_PACKAGE_CHANGED)
+            f.addDataScheme("package")
+            registerReceiver(pkgReceiver, f)
+        } catch (e: Exception) {
+        }
+        loadCatalog(false, null)
     }
 
     override fun onResume() {
@@ -322,81 +491,237 @@ class MainActivity : Activity() {
         render()
     }
 
+    override fun onDestroy() {
+        super.onDestroy()
+        try {
+            unregisterReceiver(pkgReceiver)
+        } catch (e: Exception) {
+        }
+        bg.shutdownNow()
+    }
+
+    private fun selectedSection(): Section? {
+        for (s in sections) {
+            if (s.id == selectedId) return s
+        }
+        val first = sections.firstOrNull()
+        selectedId = first?.id
+        return first
+    }
+
     private fun render() {
-        greeting.text = greetingText()
-        box.removeAllViews()
-        grids.clear()
+        shownSection = selectedSection()
+        renderRail()
+        renderPanel()
+    }
+
+    private fun select(sec: Section) {
+        if (selectedId == sec.id) {
+            scroll.smoothScrollTo(0, 0)
+            return
+        }
+        selectedId = sec.id
+        save()
+        render()
+        scroll.scrollTo(0, 0)
+        content.alpha = 0f
+        content.animate().alpha(1f).setDuration(160).start()
+    }
+
+    // ---------- left rail ----------
+
+    private fun renderRail() {
+        rail.removeAllViews()
+        val sel = shownSection
+        for (sec in sections) {
+            rail.addView(railItem(sec, sec === sel), LinearLayout.LayoutParams(dp(72), dp(62)))
+        }
+        val add = TextView(this)
+        add.text = "+"
+        add.textSize = 26f
+        add.typeface = Typeface.DEFAULT_BOLD
+        add.setTextColor(Color.parseColor("#34D399"))
+        add.gravity = Gravity.CENTER
+        add.background = rounded(cCard, 26, cStroke)
+        add.contentDescription = "New section"
+        add.setOnClickListener { newSection() }
+        val wrap = FrameLayout(this)
+        wrap.addView(add, FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER))
+        rail.addView(wrap, LinearLayout.LayoutParams(dp(72), dp(62)))
+    }
+
+    private fun railItem(sec: Section, selected: Boolean): View {
+        val accent = palette[sec.colorIdx % palette.size]
+        val wrap = FrameLayout(this)
+        wrap.contentDescription = sec.name
+
+        val pill = View(this)
+        pill.background = rounded(Color.WHITE, 2)
+        pill.visibility = if (selected) View.VISIBLE else View.INVISIBLE
+        wrap.addView(pill, FrameLayout.LayoutParams(dp(4), dp(30), Gravity.START or Gravity.CENTER_VERTICAL))
+
+        val tv = TextView(this)
+        tv.text = sec.icon
+        tv.textSize = 24f
+        tv.gravity = Gravity.CENTER
+        tv.background = if (selected) {
+            rounded(withAlpha(accent, 0x55), 18, accent, 2)
+        } else {
+            rounded(cCard, 26, cStroke)
+        }
+        wrap.addView(tv, FrameLayout.LayoutParams(dp(52), dp(52), Gravity.CENTER))
+
+        wrap.setOnClickListener { select(sec) }
+        wrap.setOnLongClickListener {
+            showSectionMenu(sec, tv)
+            true
+        }
+
+        // Drop an app on a section icon to move it into that section.
+        wrap.setOnDragListener { _, ev ->
+            when (ev.action) {
+                DragEvent.ACTION_DRAG_STARTED -> true
+                DragEvent.ACTION_DRAG_ENTERED -> {
+                    if (!selected) tv.animate().scaleX(1.2f).scaleY(1.2f).setDuration(120).start()
+                    true
+                }
+                DragEvent.ACTION_DRAG_LOCATION -> {
+                    scrollDir = 0
+                    true
+                }
+                DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED -> {
+                    tv.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+                    true
+                }
+                DragEvent.ACTION_DROP -> {
+                    tv.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+                    val dragged = ev.localState as? View
+                    val pkg = dragged?.tag as? String
+                    if (!selected && dragged != null && pkg != null) {
+                        (dragged.parent as? ViewGroup)?.removeView(dragged)
+                        if (pkg !in sec.apps) sec.apps.add(pkg)
+                        Toast.makeText(this, "Moved to " + sec.name, Toast.LENGTH_SHORT).show()
+                    }
+                    true
+                }
+                else -> true
+            }
+        }
+        return wrap
+    }
+
+    // ---------- right panel ----------
+
+    private fun renderPanel() {
+        content.removeAllViews()
+        header.removeAllViews()
+        grid = null
         missing.clear()
 
-        if (sections.isEmpty()) {
-            box.addView(emptyCard())
-            hint.text = ""
+        header.addView(makeText(greetingText(), 12f, cDim))
+
+        val sec = shownSection
+        if (sec == null) {
+            val t = makeText("Hub", 28f, Color.WHITE, true)
+            t.setPadding(0, dp(4), 0, 0)
+            header.addView(t)
+            content.addView(emptyCard())
             firstRender = false
             return
         }
 
+        val accent = palette[sec.colorIdx % palette.size]
         val pm = packageManager
-        val tileW = (resources.displayMetrics.widthPixels - dp(40)) / 4
+        val innerW = resources.displayMetrics.widthPixels - dp(72) - dp(32)
+        val cols = if (innerW >= dp(270)) 4 else 3
+        val tileW = innerW / cols
+
+        val g = GridLayout(this)
+        g.columnCount = cols
+        grid = g
+
+        var count = 0
         var n = 0
-        var total = 0
-
-        for (sec in sections) {
-            val accent = palette[sec.colorIdx % palette.size]
-
-            val wrap = LinearLayout(this)
-            wrap.orientation = LinearLayout.VERTICAL
-            box.addView(wrap, lpTop(14))
-
-            val grid = GridLayout(this)
-            grid.columnCount = 4
-            grid.visibility = if (sec.collapsed) View.GONE else View.VISIBLE
-            grids[sec.id] = grid
-
-            var count = 0
-            for (pkg in sec.apps) {
-                val intent = pm.getLaunchIntentForPackage(pkg)
-                if (intent == null) {
-                    missing.add(pkg)
-                    continue
-                }
-                val label: String
-                val icon: Drawable
-                try {
-                    label = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
-                    icon = pm.getApplicationIcon(pkg)
-                } catch (e: Exception) {
-                    missing.add(pkg)
-                    continue
-                }
-                val iv = ImageView(this)
-                iv.setImageDrawable(icon)
-                val t = tile(label, tileW, iv, cStroke) { openApp(intent) }
-                t.tag = pkg
-                enableDrag(t)
-                grid.addView(t)
-                if (firstRender) enter(t, n)
-                n++
-                count++
-                total++
+        for (pkg in sec.apps) {
+            val intent = pm.getLaunchIntentForPackage(pkg)
+            if (intent == null) {
+                missing.add(pkg)
+                continue
             }
-
-            val plus = makeText("+", 26f, accent, true)
-            plus.gravity = Gravity.CENTER
-            val addTile = tile("Add", tileW, plus, withAlpha(accent, 0x66)) { showPicker(sec) }
-            dropTarget(addTile)
-            grid.addView(addTile)
-            if (firstRender) enter(addTile, n)
+            val label: String
+            try {
+                label = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+            } catch (e: Exception) {
+                missing.add(pkg)
+                continue
+            }
+            val iv = ImageView(this)
+            bindIcon(iv, pkg) {
+                try {
+                    pm.getActivityIcon(intent)
+                } catch (e: Exception) {
+                    pm.getApplicationIcon(pkg)
+                }
+            }
+            val t = tile(label, tileW, iv, cStroke) { openApp(intent) }
+            t.tag = pkg
+            enableDrag(t)
+            g.addView(t)
+            if (firstRender) enter(t, n)
             n++
-
-            wrap.addView(buildHeader(sec, accent, count, grid))
-            wrap.addView(grid)
+            count++
         }
 
-        box.addView(button("+  New section", cCard, cAccent, cStroke) { newSection() }, lpTop(22))
-        if (total == 0) {
-            hint.text = "Tap + in a section to add your first apps"
-        } else {
-            hint.text = "Hold an app to rearrange it, move it to another section, or remove it"
+        val plus = makeText("+", 26f, accent, true)
+        plus.gravity = Gravity.CENTER
+        val addTile = tile("Add", tileW, plus, withAlpha(accent, 0x66)) { showPicker(sec) }
+        dropTarget(addTile)
+        g.addView(addTile)
+        if (firstRender) enter(addTile, n)
+
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.setPadding(0, dp(10), 0, 0)
+
+        val chip = TextView(this)
+        chip.text = sec.icon
+        chip.textSize = 22f
+        chip.gravity = Gravity.CENTER
+        chip.background = rounded(withAlpha(accent, 0x44), 14, accent)
+        row.addView(chip, LinearLayout.LayoutParams(dp(46), dp(46)))
+
+        val name = makeText(sec.name, 26f, Color.WHITE, true)
+        name.maxLines = 1
+        name.ellipsize = TextUtils.TruncateAt.END
+        name.setPadding(dp(12), 0, dp(8), 0)
+        row.addView(name, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        val more = makeText("\u00B7\u00B7\u00B7", 22f, cDim, true)
+        more.gravity = Gravity.CENTER
+        more.setPadding(dp(14), dp(8), dp(14), dp(8))
+        more.contentDescription = "Section options"
+        more.setOnClickListener { showSectionMenu(sec, more) }
+        row.addView(more)
+        header.addView(row)
+
+        val sub = makeText(if (count == 1) "1 app" else "$count apps", 13f, cDim)
+        sub.setPadding(dp(58), dp(2), 0, 0)
+        header.addView(sub)
+
+        if (count == 0) {
+            val none = makeText("Nothing here yet. Tap + to add apps.", 14f, cDim)
+            none.setPadding(dp(4), dp(8), 0, dp(10))
+            content.addView(none)
+        }
+        content.addView(g)
+        if (count > 0) {
+            val hint = makeText(
+                "Hold an app to rearrange it, drop it on a section icon to move it, or on the bin to remove it",
+                12f, cDim)
+            hint.gravity = Gravity.CENTER_HORIZONTAL
+            hint.setPadding(dp(8), dp(20), dp(8), 0)
+            content.addView(hint)
         }
         firstRender = false
     }
@@ -423,7 +748,7 @@ class MainActivity : Activity() {
         c.layoutParams = lpTop(24)
         val t = makeText("Make your first section", 20f, Color.WHITE, true)
         val d = makeText(
-            "Group your apps into sections like Games, Tools or Homebrew, then add the ones you use most.",
+            "Group your apps into sections like Games, Tools or Homebrew, give each one an icon, then add the apps you use most.",
             14f, cDim)
         d.setPadding(0, dp(8), 0, dp(20))
         c.addView(t)
@@ -432,7 +757,7 @@ class MainActivity : Activity() {
         return c
     }
 
-    private fun tile(label: String, tileW: Int, content: View, stroke: Int, onClick: () -> Unit): LinearLayout {
+    private fun tile(label: String, tileW: Int, inner: View, stroke: Int, onClick: () -> Unit): LinearLayout {
         val t = LinearLayout(this)
         t.orientation = LinearLayout.VERTICAL
         t.gravity = Gravity.CENTER_HORIZONTAL
@@ -442,18 +767,19 @@ class MainActivity : Activity() {
         lp.height = ViewGroup.LayoutParams.WRAP_CONTENT
         t.layoutParams = lp
 
+        val cardSize = minOf(dp(62), tileW - dp(8))
         val card = FrameLayout(this)
         card.background = rounded(cCard, 20, stroke)
-        card.layoutParams = LinearLayout.LayoutParams(dp(62), dp(62))
-        content.layoutParams = FrameLayout.LayoutParams(dp(42), dp(42), Gravity.CENTER)
-        card.addView(content)
+        card.layoutParams = LinearLayout.LayoutParams(cardSize, cardSize)
+        inner.layoutParams = FrameLayout.LayoutParams(cardSize - dp(20), cardSize - dp(20), Gravity.CENTER)
+        card.addView(inner)
         t.addView(card)
 
         val tv = makeText(label, 11f, Color.WHITE)
         tv.gravity = Gravity.CENTER
         tv.maxLines = 1
         tv.ellipsize = TextUtils.TruncateAt.END
-        tv.setPadding(dp(4), dp(7), dp(4), 0)
+        tv.setPadding(dp(2), dp(6), dp(2), 0)
         t.addView(tv)
 
         t.setOnClickListener {
@@ -463,77 +789,6 @@ class MainActivity : Activity() {
             onClick()
         }
         return t
-    }
-
-    private fun buildHeader(sec: Section, accent: Int, count: Int, grid: GridLayout): View {
-        val header = LinearLayout(this)
-        header.orientation = LinearLayout.HORIZONTAL
-        header.gravity = Gravity.CENTER_VERTICAL
-        header.setPadding(dp(4), dp(6), 0, dp(6))
-
-        val bar = View(this)
-        bar.background = rounded(accent, 2)
-        val barLp = LinearLayout.LayoutParams(dp(4), dp(20))
-        barLp.rightMargin = dp(10)
-        header.addView(bar, barLp)
-
-        val name = makeText(sec.name, 17f, Color.WHITE, true)
-        name.maxLines = 1
-        name.ellipsize = TextUtils.TruncateAt.END
-        header.addView(name, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        val cnt = makeText(count.toString(), 12f, cDim)
-        cnt.setPadding(dp(8), 0, dp(4), 0)
-        header.addView(cnt)
-
-        val chev = makeText(if (sec.collapsed) "▸" else "▾", 16f, cDim)
-        chev.setPadding(dp(8), 0, dp(8), 0)
-        header.addView(chev)
-
-        val more = makeText("···", 18f, cDim, true)
-        more.gravity = Gravity.CENTER
-        more.setPadding(dp(12), dp(6), dp(12), dp(6))
-        more.contentDescription = "Section options"
-        more.setOnClickListener { showSectionMenu(sec, more) }
-        header.addView(more)
-
-        header.setOnClickListener {
-            sec.collapsed = !sec.collapsed
-            grid.visibility = if (sec.collapsed) View.GONE else View.VISIBLE
-            chev.text = if (sec.collapsed) "▸" else "▾"
-            save()
-        }
-
-        // Drop an app on a section title to move it there (works for collapsed sections too).
-        header.setOnDragListener { v, ev ->
-            when (ev.action) {
-                DragEvent.ACTION_DRAG_STARTED -> true
-                DragEvent.ACTION_DRAG_ENTERED -> {
-                    v.background = rounded(withAlpha(accent, 0x33), 12)
-                    true
-                }
-                DragEvent.ACTION_DRAG_LOCATION -> {
-                    reportDragY(v, ev)
-                    true
-                }
-                DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED -> {
-                    v.background = null
-                    true
-                }
-                DragEvent.ACTION_DROP -> {
-                    v.background = null
-                    val dragged = ev.localState as? View
-                    val pkg = dragged?.tag as? String
-                    if (dragged != null && pkg != null && dragged.parent !== grid) {
-                        (dragged.parent as? ViewGroup)?.removeView(dragged)
-                        if (!hasTile(grid, pkg)) grid.addView(dragged, maxOf(grid.childCount - 1, 0))
-                    }
-                    true
-                }
-                else -> true
-            }
-        }
-        return header
     }
 
     // ---------- drag and drop ----------
@@ -568,19 +823,10 @@ class MainActivity : Activity() {
         dropTarget(t)
     }
 
-    private fun hasTile(g: GridLayout, pkg: String): Boolean {
-        for (i in 0 until g.childCount) {
-            if (g.getChildAt(i).tag == pkg) return true
-        }
-        return false
-    }
-
-    // Moves the dragged tile next to the tile it is hovering over, in any section.
+    // Moves the dragged tile next to the tile it is hovering over.
     private fun moveNear(dragged: View, target: View) {
         val g = target.parent as? GridLayout ?: return
-        val pkg = dragged.tag as? String ?: return
         val src = dragged.parent
-        if (src !== g && hasTile(g, pkg)) return
         val to = g.indexOfChild(target)
         (src as? ViewGroup)?.removeView(dragged)
         // The "+" tile has no tag and always stays last, so land just before it.
@@ -608,7 +854,7 @@ class MainActivity : Activity() {
     // ---------- section actions ----------
 
     private fun newSection() {
-        showPrompt("New section", "", "Create") { name ->
+        showSectionDialog(null) { name, icon ->
             val used = HashSet<Int>()
             for (s in sections) used.add(s.colorIdx % palette.size)
             var c = sections.size % palette.size
@@ -618,11 +864,11 @@ class MainActivity : Activity() {
                     break
                 }
             }
-            val sec = Section(UUID.randomUUID().toString(), name, c, false, ArrayList())
+            val sec = Section(UUID.randomUUID().toString(), name, icon, c, ArrayList())
             sections.add(sec)
+            selectedId = sec.id
             save()
             render()
-            scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
             showPicker(sec)
         }
     }
@@ -640,7 +886,7 @@ class MainActivity : Activity() {
     private fun showSectionMenu(sec: Section, anchor: View) {
         val i = sections.indexOf(sec)
         val popup = PopupMenu(this, anchor)
-        popup.menu.add(Menu.NONE, 1, Menu.NONE, "Rename")
+        popup.menu.add(Menu.NONE, 1, Menu.NONE, "Edit name & icon")
         popup.menu.add(Menu.NONE, 2, Menu.NONE, "Add apps")
         popup.menu.add(Menu.NONE, 3, Menu.NONE, "Change color")
         if (i > 0) popup.menu.add(Menu.NONE, 4, Menu.NONE, "Move up")
@@ -648,8 +894,9 @@ class MainActivity : Activity() {
         popup.menu.add(Menu.NONE, 6, Menu.NONE, "Delete section")
         popup.setOnMenuItemClickListener { item ->
             when (item.itemId) {
-                1 -> showPrompt("Rename section", sec.name, "Save") { n ->
+                1 -> showSectionDialog(sec) { n, ic ->
                     sec.name = n
+                    sec.icon = ic
                     save()
                     render()
                 }
@@ -678,7 +925,7 @@ class MainActivity : Activity() {
 
     // ---------- dialogs ----------
 
-    private fun cardDialog(card: LinearLayout, keyboard: Boolean): Dialog {
+    private fun cardDialog(card: LinearLayout, keyboard: Boolean, widthFrac: Float): Dialog {
         val dialog = Dialog(this)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         card.background = rounded(Color.parseColor("#14141D"), 24, cStroke)
@@ -687,7 +934,7 @@ class MainActivity : Activity() {
         val w = dialog.window
         if (w != null) {
             w.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            w.setLayout((resources.displayMetrics.widthPixels * 0.88f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+            w.setLayout((resources.displayMetrics.widthPixels * widthFrac).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
             w.setGravity(Gravity.CENTER)
             var mode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
             if (keyboard) mode = mode or WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
@@ -708,16 +955,20 @@ class MainActivity : Activity() {
         return row
     }
 
-    private fun showPrompt(title: String, initial: String, action: String, onDone: (String) -> Unit) {
+    // Name + icon dialog, used both to create a section and to edit one.
+    private fun showSectionDialog(existing: Section?, onDone: (String, String) -> Unit) {
         val card = LinearLayout(this)
         card.orientation = LinearLayout.VERTICAL
-        val dialog = cardDialog(card, true)
+        val dialog = cardDialog(card, true, 0.92f)
 
-        val tt = makeText(title, 20f, Color.WHITE, true)
-        tt.setPadding(0, 0, 0, dp(14))
+        var chosen = existing?.icon ?: icons[41]
+        var touched = existing != null
+
+        val tt = makeText(if (existing == null) "New section" else "Edit section", 20f, Color.WHITE, true)
+        tt.setPadding(0, 0, 0, dp(12))
 
         val input = EditText(this)
-        input.setText(initial)
+        input.setText(existing?.name ?: "")
         input.setSelection(input.text.length)
         input.hint = "Name, e.g. Games"
         input.setHintTextColor(cDim)
@@ -729,22 +980,96 @@ class MainActivity : Activity() {
         input.imeOptions = EditorInfo.IME_ACTION_DONE
         input.filters = arrayOf<InputFilter>(InputFilter.LengthFilter(24))
 
+        val label = makeText("Icon", 13f, cDim)
+        label.setPadding(dp(2), dp(16), 0, dp(8))
+
+        val cells = ArrayList<TextView>()
+        fun refresh() {
+            for (c in cells) {
+                if (c.text.toString() == chosen) {
+                    c.background = rounded(withAlpha(cAccent, 0x55), 12, cAccent, 2)
+                } else {
+                    c.background = rounded(cCard, 12)
+                }
+            }
+        }
+
+        val iconGrid = GridLayout(this)
+        iconGrid.columnCount = 7
+        val cellSize = ((resources.displayMetrics.widthPixels * 0.92f).toInt() - dp(40)) / 7
+        for (ic in icons) {
+            val c = TextView(this)
+            c.text = ic
+            c.textSize = 22f
+            c.gravity = Gravity.CENTER
+            val lp = GridLayout.LayoutParams()
+            lp.width = cellSize - dp(4)
+            lp.height = cellSize - dp(4)
+            lp.setMargins(dp(2), dp(2), dp(2), dp(2))
+            c.layoutParams = lp
+            c.setOnClickListener {
+                chosen = ic
+                touched = true
+                refresh()
+            }
+            cells.add(c)
+            iconGrid.addView(c)
+        }
+        refresh()
+
+        val custom = EditText(this)
+        custom.hint = "Or type your own emoji or letter"
+        custom.setHintTextColor(cDim)
+        custom.setTextColor(Color.WHITE)
+        custom.background = rounded(cCard, 14, cStroke)
+        custom.setPadding(dp(16), dp(12), dp(16), dp(12))
+        custom.isSingleLine = true
+
+        input.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) {
+                if (!touched) {
+                    chosen = suggestIcon(s?.toString() ?: "")
+                    refresh()
+                }
+            }
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        })
+        custom.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) {
+                val glyph = firstGlyph(s?.toString() ?: "")
+                if (glyph.isNotEmpty()) {
+                    chosen = glyph
+                    touched = true
+                    refresh()
+                }
+            }
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        })
+
+        val body = LinearLayout(this)
+        body.orientation = LinearLayout.VERTICAL
+        body.addView(input)
+        body.addView(label)
+        body.addView(iconGrid)
+        body.addView(custom, lpTop(8))
+        val sv = ScrollView(this)
+        sv.isVerticalScrollBarEnabled = false
+        sv.addView(body)
+
         val cancel = button("Cancel", cCard, cDim, cStroke) { dialog.dismiss() }
-        val go = button(action, cAccent, Color.WHITE, 0) {
+        val go = button(if (existing == null) "Create" else "Save", cAccent, Color.WHITE, 0) {
             val name = input.text.toString().trim()
             if (name.isNotEmpty()) {
                 dialog.dismiss()
-                onDone(name)
+                onDone(name, chosen)
             }
-        }
-        input.setOnEditorActionListener { _, _, _ ->
-            go.performClick()
-            true
         }
 
         card.addView(tt)
-        card.addView(input)
-        card.addView(buttonRow(cancel, go), lpTop(16))
+        card.addView(sv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        card.addView(buttonRow(cancel, go), lpTop(14))
         input.requestFocus()
         dialog.show()
     }
@@ -752,7 +1077,7 @@ class MainActivity : Activity() {
     private fun showConfirm(title: String, msg: String, action: String, onYes: () -> Unit) {
         val card = LinearLayout(this)
         card.orientation = LinearLayout.VERTICAL
-        val dialog = cardDialog(card, false)
+        val dialog = cardDialog(card, false, 0.88f)
 
         val tt = makeText(title, 20f, Color.WHITE, true)
         val mm = makeText(msg, 14f, cDim)
@@ -770,17 +1095,14 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
+    // The list of apps loads in the background; the sheet opens instantly.
     private fun showPicker(sec: Section) {
-        val pm = packageManager
-        val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val all = pm.queryIntentActivities(main, 0)
-            .map { Entry(it.activityInfo.packageName, it.loadLabel(pm).toString(), it.loadIcon(pm)) }
-            .filter { it.pkg != packageName }
-            .distinctBy { it.pkg }
-            .sortedBy { it.label.lowercase() }
         val current: List<String> = sec.apps.toList()
         val selected = current.toMutableSet()
-        var shown: List<Entry> = all
+        var all: List<Entry> = emptyList()
+        var shown: List<Entry> = emptyList()
+        var ready = false
+        var query = ""
 
         // Which other sections already hold an app, so duplicates are easy to spot.
         val elsewhere = HashMap<String, String>()
@@ -799,10 +1121,10 @@ class MainActivity : Activity() {
         sheet.orientation = LinearLayout.VERTICAL
         sheet.setPadding(dp(20), dp(20), dp(20), dp(12))
         val r = dp(28).toFloat()
-        val bg = GradientDrawable()
-        bg.setColor(Color.parseColor("#14141D"))
-        bg.cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
-        sheet.background = bg
+        val sheetBg = GradientDrawable()
+        sheetBg.setColor(Color.parseColor("#14141D"))
+        sheetBg.cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+        sheet.background = sheetBg
 
         val title = makeText("Add apps to ${sec.name}", 20f, Color.WHITE, true)
         title.maxLines = 1
@@ -818,6 +1140,10 @@ class MainActivity : Activity() {
         search.isSingleLine = true
         search.inputType = InputType.TYPE_CLASS_TEXT
 
+        val status = makeText("Loading apps...", 14f, cDim)
+        status.gravity = Gravity.CENTER
+        status.setPadding(0, dp(28), 0, dp(12))
+
         val list = ListView(this)
         list.divider = null
         list.dividerHeight = 0
@@ -829,27 +1155,46 @@ class MainActivity : Activity() {
             override fun getItemId(position: Int): Long = position.toLong()
             override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
                 val e = shown[position]
-                val row = LinearLayout(this@MainActivity)
-                row.orientation = LinearLayout.HORIZONTAL
-                row.gravity = Gravity.CENTER_VERTICAL
-                row.setPadding(dp(4), dp(10), dp(4), dp(10))
-                val iv = ImageView(this@MainActivity)
-                iv.layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
-                iv.setImageDrawable(e.icon)
-                val names = LinearLayout(this@MainActivity)
-                names.orientation = LinearLayout.VERTICAL
-                names.setPadding(dp(14), 0, dp(8), 0)
-                names.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                names.addView(makeText(e.label, 16f, Color.WHITE))
+                val row: View
+                val h: Row
+                if (convertView == null) {
+                    val r2 = LinearLayout(this@MainActivity)
+                    r2.orientation = LinearLayout.HORIZONTAL
+                    r2.gravity = Gravity.CENTER_VERTICAL
+                    r2.setPadding(dp(4), dp(10), dp(4), dp(10))
+                    val iv = ImageView(this@MainActivity)
+                    iv.layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                    val names = LinearLayout(this@MainActivity)
+                    names.orientation = LinearLayout.VERTICAL
+                    names.setPadding(dp(14), 0, dp(8), 0)
+                    names.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    val nameTv = makeText("", 16f, Color.WHITE)
+                    val subTv = makeText("", 11f, cDim)
+                    names.addView(nameTv)
+                    names.addView(subTv)
+                    val cb = CheckBox(this@MainActivity)
+                    cb.isClickable = false
+                    cb.isFocusable = false
+                    r2.addView(iv)
+                    r2.addView(names)
+                    r2.addView(cb)
+                    h = Row(iv, nameTv, subTv, cb)
+                    r2.tag = h
+                    row = r2
+                } else {
+                    row = convertView
+                    h = convertView.tag as Row
+                }
+                h.name.text = e.label
                 val other = elsewhere[e.pkg]
-                if (other != null) names.addView(makeText("Also in $other", 11f, cDim))
-                val cb = CheckBox(this@MainActivity)
-                cb.isChecked = e.pkg in selected
-                cb.isClickable = false
-                cb.isFocusable = false
-                row.addView(iv)
-                row.addView(names)
-                row.addView(cb)
+                if (other != null) {
+                    h.sub.text = "Also in $other"
+                    h.sub.visibility = View.VISIBLE
+                } else {
+                    h.sub.visibility = View.GONE
+                }
+                h.check.isChecked = e.pkg in selected
+                bindIcon(h.icon, e.pkg) { e.ri.loadIcon(packageManager) }
                 return row
             }
         }
@@ -860,11 +1205,24 @@ class MainActivity : Activity() {
             adapter.notifyDataSetChanged()
         }
 
+        fun applyFilter() {
+            shown = if (query.isEmpty()) all else all.filter { it.label.contains(query, ignoreCase = true) }
+            if (!ready) {
+                status.text = "Loading apps..."
+                status.visibility = View.VISIBLE
+            } else if (shown.isEmpty()) {
+                status.text = "No apps found"
+                status.visibility = View.VISIBLE
+            } else {
+                status.visibility = View.GONE
+            }
+            adapter.notifyDataSetChanged()
+        }
+
         search.addTextChangedListener(object : TextWatcher {
             override fun afterTextChanged(s: Editable?) {
-                val q = s?.toString()?.trim().orEmpty()
-                shown = if (q.isEmpty()) all else all.filter { it.label.contains(q, ignoreCase = true) }
-                adapter.notifyDataSetChanged()
+                query = s?.toString()?.trim().orEmpty()
+                applyFilter()
             }
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -886,8 +1244,9 @@ class MainActivity : Activity() {
 
         sheet.addView(title)
         sheet.addView(search)
+        sheet.addView(status)
         val listLp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        listLp.topMargin = dp(12)
+        listLp.topMargin = dp(8)
         sheet.addView(list, listLp)
         sheet.addView(done, lpTop(12))
 
@@ -901,5 +1260,12 @@ class MainActivity : Activity() {
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         }
         dialog.show()
+
+        applyFilter()
+        loadCatalog(false) {
+            all = catalog ?: emptyList()
+            ready = true
+            applyFilter()
+        }
     }
 }

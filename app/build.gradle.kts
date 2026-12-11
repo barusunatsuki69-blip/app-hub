@@ -3,6 +3,9 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Every CI build gets a higher version, so a new APK always installs over the old one.
+val buildNo = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+
 android {
     namespace = "com.franco.apphub"
     compileSdk = 34
@@ -11,8 +14,8 @@ android {
         applicationId = "com.franco.apphub"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = buildNo
+        versionName = "1.$buildNo"
     }
     // Fixed signing key so every build can update the previous one
     // (otherwise Android makes you uninstall first and your sections are lost).
