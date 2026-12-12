@@ -22,9 +22,11 @@ import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.DragEvent
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.Menu
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
@@ -69,6 +71,9 @@ class MainActivity : Activity() {
 
     private lateinit var root: FrameLayout
     private lateinit var rail: LinearLayout
+    private lateinit var railScroll: ScrollView
+    private lateinit var scrim: View
+    private lateinit var swipe: GestureDetector
     private lateinit var header: LinearLayout
     private lateinit var scroll: ScrollView
     private lateinit var content: LinearLayout
@@ -81,6 +86,8 @@ class MainActivity : Activity() {
     private var dragActive = false
     private var scrollDir = 0
     private var scrolling = false
+    private var railOpen = false
+    private var railForDrag = false
 
     // The app list and the icons are loaded off the main thread, so nothing can freeze the screen.
     private val ui = Handler(Looper.getMainLooper())
@@ -176,6 +183,24 @@ class MainActivity : Activity() {
         b.background = rounded(bg, 16, stroke)
         b.setPadding(dp(16), dp(14), dp(16), dp(14))
         b.setOnClickListener { onClick() }
+        return b
+    }
+
+    // Three-bar button that brings the section rail back.
+    private fun menuButton(): View {
+        val b = LinearLayout(this)
+        b.orientation = LinearLayout.VERTICAL
+        b.gravity = Gravity.CENTER
+        b.background = rounded(cCard, 14, cStroke)
+        b.contentDescription = "Sections"
+        for (k in 0 until 3) {
+            val bar = View(this)
+            bar.background = rounded(Color.WHITE, 1)
+            val barLp = LinearLayout.LayoutParams(dp(18), dp(2))
+            if (k > 0) barLp.topMargin = dp(4)
+            b.addView(bar, barLp)
+        }
+        b.setOnClickListener { setRail(true) }
         return b
     }
 
@@ -382,29 +407,28 @@ class MainActivity : Activity() {
             intArrayOf(Color.parseColor("#0B0B12"), Color.parseColor("#171126"))
         )
 
-        val main = LinearLayout(this)
-        main.orientation = LinearLayout.HORIZONTAL
+        val main = FrameLayout(this)
         root.addView(main, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // Left rail: one icon per section.
-        val railScroll = ScrollView(this)
+        // Left rail: one icon per section. It slides in over the panel and out again.
+        railScroll = ScrollView(this)
         railScroll.isVerticalScrollBarEnabled = false
         railScroll.setBackgroundColor(Color.parseColor("#0D0D14"))
         rail = LinearLayout(this)
         rail.orientation = LinearLayout.VERTICAL
         rail.setPadding(0, dp(16), 0, dp(24))
         railScroll.addView(rail)
-        main.addView(railScroll, LinearLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // Right panel: section title and the app grid.
+        // Main panel: section title and the app grid, always full width.
         val panel = LinearLayout(this)
         panel.orientation = LinearLayout.VERTICAL
-        main.addView(panel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
+        main.addView(panel, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
         header = LinearLayout(this)
         header.orientation = LinearLayout.VERTICAL
-        header.setPadding(dp(20), dp(24), dp(8), dp(8))
+        header.setPadding(dp(16), dp(24), dp(8), dp(8))
         panel.addView(header)
 
         scroll = ScrollView(this)
@@ -414,6 +438,16 @@ class MainActivity : Activity() {
         content.setPadding(dp(16), dp(4), dp(16), dp(140))
         scroll.addView(content)
         panel.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Dim layer behind the rail while it is open; tap it to close the rail.
+        scrim = View(this)
+        scrim.setBackgroundColor(Color.parseColor("#99000000"))
+        scrim.alpha = 0f
+        scrim.setOnClickListener { setRail(false) }
+        scrim.isClickable = false
+        main.addView(scrim, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        main.addView(railScroll, FrameLayout.LayoutParams(dp(72), ViewGroup.LayoutParams.MATCH_PARENT))
 
         trash = makeText("Drop here to remove", 14f, Color.parseColor("#FF9AAA"), true)
         trash.gravity = Gravity.CENTER
@@ -451,6 +485,8 @@ class MainActivity : Activity() {
             when (ev.action) {
                 DragEvent.ACTION_DRAG_STARTED -> {
                     dragActive = true
+                    railForDrag = true
+                    applyRail(true)
                     trash.animate().alpha(1f).setDuration(150).start()
                     true
                 }
@@ -461,6 +497,8 @@ class MainActivity : Activity() {
                 DragEvent.ACTION_DRAG_ENDED -> {
                     dragActive = false
                     scrollDir = 0
+                    railForDrag = false
+                    applyRail(true)
                     trash.animate().alpha(0f).setDuration(150).start()
                     val dragged = ev.localState as? View
                     if (dragged != null) dragged.alpha = 1f
@@ -473,6 +511,24 @@ class MainActivity : Activity() {
         }
 
         setContentView(root)
+
+        railOpen = sections.isEmpty()
+        applyRail(false)
+        swipe = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
+                if (e1 == null) return false
+                val dx = e2.x - e1.x
+                val dy = e2.y - e1.y
+                if (Math.abs(velocityX) > dp(600) && Math.abs(dx) > dp(80) && Math.abs(dx) > Math.abs(dy) * 2) {
+                    if (dx > 0 && !railOpen && e1.x > dp(28)) {
+                        setRail(true)
+                    } else if (dx < 0 && railOpen) {
+                        setRail(false)
+                    }
+                }
+                return false
+            }
+        })
 
         try {
             val f = IntentFilter()
@@ -500,6 +556,41 @@ class MainActivity : Activity() {
         bg.shutdownNow()
     }
 
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (::swipe.isInitialized) swipe.onTouchEvent(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (railOpen && sections.isNotEmpty()) {
+            setRail(false)
+        } else {
+            super.onBackPressed()
+        }
+    }
+
+    private fun setRail(open: Boolean) {
+        railOpen = open
+        applyRail(true)
+    }
+
+    // The rail slides in over the panel (dimming it) and slides out again. While an app is being
+    // dragged it also peeks in, so its section icons can be used as drop targets.
+    private fun applyRail(animated: Boolean) {
+        val show = railOpen || railForDrag
+        val tx = if (show) 0f else -dp(72).toFloat()
+        val dim = if (railOpen && sections.isNotEmpty()) 1f else 0f
+        scrim.isClickable = dim > 0f
+        if (animated) {
+            railScroll.animate().translationX(tx).setDuration(200).start()
+            scrim.animate().alpha(dim).setDuration(200).start()
+        } else {
+            railScroll.translationX = tx
+            scrim.alpha = dim
+        }
+    }
+
     private fun selectedSection(): Section? {
         for (s in sections) {
             if (s.id == selectedId) return s
@@ -516,10 +607,9 @@ class MainActivity : Activity() {
     }
 
     private fun select(sec: Section) {
-        if (selectedId == sec.id) {
-            scroll.smoothScrollTo(0, 0)
-            return
-        }
+        railOpen = false
+        applyRail(true)
+        if (selectedId == sec.id) return
         selectedId = sec.id
         save()
         render()
@@ -618,10 +708,9 @@ class MainActivity : Activity() {
         grid = null
         missing.clear()
 
-        header.addView(makeText(greetingText(), 12f, cDim))
-
         val sec = shownSection
         if (sec == null) {
+            header.addView(makeText(greetingText(), 12f, cDim))
             val t = makeText("Hub", 28f, Color.WHITE, true)
             t.setPadding(0, dp(4), 0, 0)
             header.addView(t)
@@ -632,8 +721,8 @@ class MainActivity : Activity() {
 
         val accent = palette[sec.colorIdx % palette.size]
         val pm = packageManager
-        val innerW = resources.displayMetrics.widthPixels - dp(72) - dp(32)
-        val cols = if (innerW >= dp(270)) 4 else 3
+        val innerW = resources.displayMetrics.widthPixels - dp(32)
+        val cols = maxOf(3, minOf(6, innerW / dp(82)))
         val tileW = innerW / cols
 
         val g = GridLayout(this)
@@ -682,19 +771,24 @@ class MainActivity : Activity() {
         val row = LinearLayout(this)
         row.orientation = LinearLayout.HORIZONTAL
         row.gravity = Gravity.CENTER_VERTICAL
-        row.setPadding(0, dp(10), 0, 0)
+        row.setPadding(0, dp(4), 0, 0)
+
+        val menu = menuButton()
+        val menuLp = LinearLayout.LayoutParams(dp(44), dp(44))
+        menuLp.rightMargin = dp(10)
+        row.addView(menu, menuLp)
 
         val chip = TextView(this)
         chip.text = sec.icon
-        chip.textSize = 22f
+        chip.textSize = 20f
         chip.gravity = Gravity.CENTER
         chip.background = rounded(withAlpha(accent, 0x44), 14, accent)
-        row.addView(chip, LinearLayout.LayoutParams(dp(46), dp(46)))
+        row.addView(chip, LinearLayout.LayoutParams(dp(44), dp(44)))
 
-        val name = makeText(sec.name, 26f, Color.WHITE, true)
+        val name = makeText(sec.name, 24f, Color.WHITE, true)
         name.maxLines = 1
         name.ellipsize = TextUtils.TruncateAt.END
-        name.setPadding(dp(12), 0, dp(8), 0)
+        name.setPadding(dp(10), 0, dp(8), 0)
         row.addView(name, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         val more = makeText("\u00B7\u00B7\u00B7", 22f, cDim, true)
@@ -705,8 +799,9 @@ class MainActivity : Activity() {
         row.addView(more)
         header.addView(row)
 
-        val sub = makeText(if (count == 1) "1 app" else "$count apps", 13f, cDim)
-        sub.setPadding(dp(58), dp(2), 0, 0)
+        val apps = if (count == 1) "1 app" else "$count apps"
+        val sub = makeText(greetingText() + "  \u00B7  " + apps, 13f, cDim)
+        sub.setPadding(dp(4), dp(8), 0, 0)
         header.addView(sub)
 
         if (count == 0) {
@@ -767,7 +862,7 @@ class MainActivity : Activity() {
         lp.height = ViewGroup.LayoutParams.WRAP_CONTENT
         t.layoutParams = lp
 
-        val cardSize = minOf(dp(62), tileW - dp(8))
+        val cardSize = minOf(dp(66), tileW - dp(10))
         val card = FrameLayout(this)
         card.background = rounded(cCard, 20, stroke)
         card.layoutParams = LinearLayout.LayoutParams(cardSize, cardSize)
@@ -867,6 +962,8 @@ class MainActivity : Activity() {
             val sec = Section(UUID.randomUUID().toString(), name, icon, c, ArrayList())
             sections.add(sec)
             selectedId = sec.id
+            railOpen = false
+            applyRail(true)
             save()
             render()
             showPicker(sec)
@@ -914,6 +1011,10 @@ class MainActivity : Activity() {
                     "Delete"
                 ) {
                     sections.remove(sec)
+                    if (sections.isEmpty()) {
+                        railOpen = true
+                        applyRail(true)
+                    }
                     save()
                     render()
                 }
